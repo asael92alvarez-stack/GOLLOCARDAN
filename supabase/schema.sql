@@ -140,6 +140,15 @@ ALTER TABLE public.cash_movements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cash_expenses ENABLE ROW LEVEL SECURITY;
 
 -- Políticas para usuarios autenticados con Supabase Auth
+DROP POLICY IF EXISTS "authenticated_all_config" ON public.workshop_config;
+DROP POLICY IF EXISTS "authenticated_all_inventory" ON public.inventory_items;
+DROP POLICY IF EXISTS "authenticated_all_clients" ON public.clients;
+DROP POLICY IF EXISTS "authenticated_all_quotes" ON public.quotes;
+DROP POLICY IF EXISTS "authenticated_all_orders" ON public.workshop_orders;
+DROP POLICY IF EXISTS "authenticated_all_notes" ON public.delivery_notes;
+DROP POLICY IF EXISTS "authenticated_all_cash_in" ON public.cash_movements;
+DROP POLICY IF EXISTS "authenticated_all_cash_out" ON public.cash_expenses;
+
 CREATE POLICY "authenticated_all_config" ON public.workshop_config FOR ALL TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "authenticated_all_inventory" ON public.inventory_items FOR ALL TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "authenticated_all_clients" ON public.clients FOR ALL TO authenticated USING (true) WITH CHECK (true);
