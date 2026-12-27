@@ -30,6 +30,42 @@ export interface HydratedWorkshopData {
   cashExpenses: CashExpense[];
 }
 
+export function formatSupabaseError(err: unknown): string {
+  const e = err as { code?: string; message?: string; details?: string } | null;
+  const code = String(e?.code || '');
+  const raw = String(e?.message || e?.details || err || '').trim();
+  const lower = raw.toLowerCase();
+
+  if (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    lower.includes('could not find the table') ||
+    lower.includes('does not exist')
+  ) {
+    return 'Faltan las tablas en Supabase. Ejecuta supabase/schema.sql en SQL Editor.';
+  }
+  if (
+    code === '42501' ||
+    lower.includes('row-level security') ||
+    lower.includes('permission denied')
+  ) {
+    return 'Permiso denegado (RLS). Revisa las políticas en supabase/schema.sql e inicia sesión con Supabase Auth.';
+  }
+  if (code === '23505' || lower.includes('duplicate key')) {
+    return 'Registro duplicado (el SKU o ID ya existe en Supabase).';
+  }
+  if (code === '23503' || lower.includes('foreign key')) {
+    return 'Falta un cliente/registro relacionado en Supabase.';
+  }
+  if (code === '23514' || lower.includes('check constraint')) {
+    return `Valor rechazado por la tabla: ${raw.slice(0, 110)}`;
+  }
+  if (raw) {
+    return raw.length > 140 ? `${raw.slice(0, 140)}…` : raw;
+  }
+  return 'No se pudo conectar con Supabase.';
+}
+
 /* ---------------- ROW MAPPERS ---------------- */
 
 function mapInventoryFromDb(row: Record<string, unknown>): InventoryItem {
@@ -402,4 +438,59 @@ export async function clearCashDayFromDb(): Promise<void> {
   ]);
   if (inRes.error) throw inRes.error;
   if (outRes.error) throw outRes.error;
+}
+
+export async function syncAllDataToDb(data: HydratedWorkshopData): Promise<void> {
+  if (!supabase) return;
+
+  await saveConfigToDb(data.workshopConfig, data.exchangeRate);
+
+  if (data.clients.length > 0) {
+    const { error } = await supabase.from('clients').upsert(data.clients.map(mapClientToDb));
+    if (error) throw error;
+  }
+  if (data.inventory.length > 0) {
+    await saveInventoryItemsToDb(data.inventory);
+  }
+  if (data.quotes.length > 0) {
+    const { error } = await supabase.from('quotes').upsert(data.quotes.map(mapQuoteToDb));
+    if (error) throw error;
+  }
+  if (data.orders.length > 0) {
+    const { error } = await supabase.from('workshop_orders').upsert(data.orders.map(mapOrderToDb));
+    if (error) throw error;
+  }
+  if (data.dispatches.length > 0) {
+    const { error } = await supabase
+      .from('delivery_notes')
+      .upsert(data.dispatches.map(mapDeliveryNoteToDb));
+    if (error) throw error;
+  }
+  if (data.cashMovements.length > 0) {
+    const { error } = await supabase.from('cash_movements').upsert(
+      data.cashMovements.map((mov) => ({
+        id: mov.id,
+        date: mov.date,
+        time: mov.time,
+        concept: mov.concept,
+        method: mov.method,
+        amount_usd: mov.amountUsd,
+      }))
+    );
+    if (error) throw error;
+  }
+  if (data.cashExpenses.length > 0) {
+    const { error } = await supabase.from('cash_expenses').upsert(
+      data.cashExpenses.map((exp) => ({
+        id: exp.id,
+        date: exp.date,
+        time: exp.time,
+        concept: exp.concept,
+        category: exp.category,
+        method: exp.method,
+        amount_usd: exp.amountUsd,
+      }))
+    );
+    if (error) throw error;
+  }
 }

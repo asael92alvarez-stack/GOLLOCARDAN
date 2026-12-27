@@ -83,6 +83,7 @@ import {
   deleteOrderFromDb,
   deleteQuoteFromDb,
   fetchAllWorkshopData,
+  formatSupabaseError,
   saveCashExpenseToDb,
   saveCashMovementToDb,
   saveClientToDb,
@@ -92,6 +93,7 @@ import {
   saveInventoryItemToDb,
   saveOrderToDb,
   saveQuoteToDb,
+  syncAllDataToDb,
 } from './services/supabaseSync';
 import {
   calcDepositsTotal,
@@ -208,7 +210,7 @@ export default function App() {
     setToast({ message, type });
     setTimeout(() => {
       setToast((curr) => (curr?.message === message ? null : curr));
-    }, 3200);
+    }, type === 'error' ? 9000 : 3200);
   }, []);
 
   const handleWorkshopClick = useCallback(
@@ -298,8 +300,9 @@ export default function App() {
   const runCloudSync = useCallback(
     (task: Promise<void>) => {
       if (!isSupabaseConfigured) return;
-      task.catch(() => {
-        showToast('No se pudo guardar el cambio en Supabase', 'error');
+      task.catch((err) => {
+        console.error('[Supabase sync error]', err);
+        showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
       });
     },
     [showToast]
@@ -318,8 +321,9 @@ export default function App() {
       setDispatches(data.dispatches);
       setCashMovements(data.cashMovements);
       setCashExpenses(data.cashExpenses);
-    } catch {
-      showToast('No se pudieron cargar los datos desde Supabase', 'error');
+    } catch (err) {
+      console.error('[Supabase load error]', err);
+      showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
     }
   }, [
     setWorkshopConfig,
@@ -528,19 +532,49 @@ export default function App() {
           confirmLabel: 'Restaurar respaldo',
           tone: 'primary',
           onConfirm: () => {
-            if (parsed.workshopConfig) {
-              setWorkshopConfig({ ...DEFAULT_WORKSHOP_CONFIG, ...parsed.workshopConfig });
-            }
-            if (typeof parsed.exchangeRate === 'number' && parsed.exchangeRate > 0) {
-              setExchangeRate(parsed.exchangeRate);
-            }
-            if (Array.isArray(parsed.inventory)) setInventory(parsed.inventory);
-            if (Array.isArray(parsed.clients)) setClients(parsed.clients);
-            if (Array.isArray(parsed.quotes)) setQuotes(parsed.quotes);
-            if (Array.isArray(parsed.orders)) setOrders(parsed.orders);
-            if (Array.isArray(parsed.dispatches)) setDispatches(parsed.dispatches);
-            if (Array.isArray(parsed.cashMovements)) setCashMovements(parsed.cashMovements);
-            if (Array.isArray(parsed.cashExpenses)) setCashExpenses(parsed.cashExpenses);
+            const nextConfig = parsed.workshopConfig
+              ? { ...DEFAULT_WORKSHOP_CONFIG, ...parsed.workshopConfig }
+              : workshopConfig;
+            const nextRate =
+              typeof parsed.exchangeRate === 'number' && parsed.exchangeRate > 0
+                ? parsed.exchangeRate
+                : exchangeRate;
+            const nextInventory = Array.isArray(parsed.inventory) ? parsed.inventory : inventory;
+            const nextClients = Array.isArray(parsed.clients) ? parsed.clients : clients;
+            const nextQuotes = Array.isArray(parsed.quotes) ? parsed.quotes : quotes;
+            const nextOrders = Array.isArray(parsed.orders) ? parsed.orders : orders;
+            const nextDispatches = Array.isArray(parsed.dispatches) ? parsed.dispatches : dispatches;
+            const nextCashIn = Array.isArray(parsed.cashMovements)
+              ? parsed.cashMovements
+              : cashMovements;
+            const nextCashOut = Array.isArray(parsed.cashExpenses)
+              ? parsed.cashExpenses
+              : cashExpenses;
+
+            setWorkshopConfig(nextConfig);
+            setExchangeRate(nextRate);
+            setInventory(nextInventory);
+            setClients(nextClients);
+            setQuotes(nextQuotes);
+            setOrders(nextOrders);
+            setDispatches(nextDispatches);
+            setCashMovements(nextCashIn);
+            setCashExpenses(nextCashOut);
+
+            runCloudSync(
+              syncAllDataToDb({
+                workshopConfig: nextConfig,
+                exchangeRate: nextRate,
+                inventory: nextInventory,
+                clients: nextClients,
+                quotes: nextQuotes,
+                orders: nextOrders,
+                dispatches: nextDispatches,
+                cashMovements: nextCashIn,
+                cashExpenses: nextCashOut,
+              })
+            );
+
             setConfigDrawerOpen(false);
             playWorkshopSound('success', soundEnabled);
             showToast('Respaldo restaurado correctamente');
@@ -817,24 +851,32 @@ export default function App() {
     };
 
     const approvedQuote: Quote = { ...payload.quote, status: 'Aprobada' };
+    const targetClient = clients.find((c) => c.id === payload.quote.clientId);
+    const updatedClient =
+      targetClient && payload.quote.machinery && !targetClient.equipmentHistory.includes(payload.quote.machinery)
+        ? {
+            ...targetClient,
+            equipmentHistory: [...targetClient.equipmentHistory, payload.quote.machinery],
+          }
+        : null;
+
     setQuotes((prev) =>
       prev.map((q) => (q.id === payload.quote.id ? approvedQuote : q))
     );
     setOrders((prev) => [newOrder, ...prev]);
-    runCloudSync(saveQuoteToDb(approvedQuote));
-    runCloudSync(saveOrderToDb(newOrder));
-
-    if (payload.quote.machinery) {
-      const targetClient = clients.find((c) => c.id === payload.quote.clientId);
-      if (targetClient && !targetClient.equipmentHistory.includes(payload.quote.machinery)) {
-        const updatedClient: Client = {
-          ...targetClient,
-          equipmentHistory: [...targetClient.equipmentHistory, payload.quote.machinery],
-        };
-        setClients((prev) => prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)));
-        runCloudSync(saveClientToDb(updatedClient));
-      }
+    if (updatedClient) {
+      setClients((prev) => prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)));
     }
+
+    runCloudSync(
+      (async () => {
+        if (updatedClient) {
+          await saveClientToDb(updatedClient);
+        }
+        await saveQuoteToDb(approvedQuote);
+        await saveOrderToDb(newOrder);
+      })()
+    );
 
     if (payload.depositUsd > 0) {
       const movement: CashMovement = {
