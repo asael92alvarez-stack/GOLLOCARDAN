@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   Calculator,
   CheckCircle2,
   FileText,
@@ -16,15 +17,10 @@ import {
   VolumeX,
   Wrench,
 } from 'lucide-react';
-import { CashDrawer } from './components/drawers/CashDrawer';
 import { ClientHistoryDrawer } from './components/drawers/ClientHistoryDrawer';
-import { ConfigDrawer } from './components/drawers/ConfigDrawer';
 import { OrderDetailDrawer } from './components/drawers/OrderDetailDrawer';
 import { PosDrawer } from './components/drawers/PosDrawer';
-import {
-  PrintableDocumentDrawer,
-  type PrintableDoc,
-} from './components/drawers/PrintableDocumentDrawer';
+import type { PrintableDoc } from './components/drawers/PrintableDocumentDrawer';
 import { QuoteFormDrawer } from './components/drawers/QuoteFormDrawer';
 import { RateDrawer } from './components/drawers/RateDrawer';
 import {
@@ -54,8 +50,11 @@ import {
   INITIAL_QUOTES,
   NON_CREDIT_PAYMENT_METHODS,
 } from './data/initialData';
+import { useBcvRate } from './hooks/useBcvRate';
 import { usePersistentState } from './hooks/usePersistentState';
 import type {
+  AuditLogEntry,
+  CashClosure,
   CashExpense,
   CashMovement,
   Client,
@@ -71,19 +70,33 @@ import type {
   StampState,
   TabId,
   ToastState,
+  UserRole,
+  UserRoleEntry,
   WorkshopBackup,
   WorkshopConfig,
   WorkshopOrder,
 } from './types';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
-  clearCashDayFromDb,
+  addOrderDepositAtomic,
+  approveQuoteAtomic,
+  closeCashDayAtomic,
+  confirmDispatchAtomic,
+  confirmPosSaleAtomic,
   deleteCashExpenseFromDb,
   deleteClientFromDb,
   deleteOrderFromDb,
+  deleteOrderPhotoFromStorage,
   deleteQuoteFromDb,
   fetchAllWorkshopData,
+  fetchAuditLogs,
+  fetchCurrentUserRole,
+  fetchUserRoles,
   formatSupabaseError,
+  getNextDocIdFromDb,
+  isPhase1SchemaReady,
+  logAuditEvent,
+  registerClientPaymentAtomic,
   saveCashExpenseToDb,
   saveCashMovementToDb,
   saveClientToDb,
@@ -93,14 +106,33 @@ import {
   saveInventoryItemToDb,
   saveOrderToDb,
   saveQuoteToDb,
+  subscribeToWorkshopRealtime,
   syncAllDataToDb,
+  updateUserRoleInDb,
+  uploadOrderPhotoToStorage,
 } from './services/supabaseSync';
+
+const CashDrawer = lazy(() =>
+  import('./components/drawers/CashDrawer').then((m) => ({ default: m.CashDrawer }))
+);
+const ConfigDrawer = lazy(() =>
+  import('./components/drawers/ConfigDrawer').then((m) => ({ default: m.ConfigDrawer }))
+);
+const PrintableDocumentDrawer = lazy(() =>
+  import('./components/drawers/PrintableDocumentDrawer').then((m) => ({
+    default: m.PrintableDocumentDrawer,
+  }))
+);
+const ReportsDrawer = lazy(() =>
+  import('./components/drawers/ReportsDrawer').then((m) => ({ default: m.ReportsDrawer }))
+);
 import {
   calcDepositsTotal,
   calcItemsTotal,
   formatUsd,
   getCurrentDateStr,
   getCurrentTimeStr,
+  getTodayIsoDate,
   isoDateToDisplayDate,
   nextSequentialId,
 } from './utils/format';
@@ -168,11 +200,17 @@ export default function App() {
     'gc_cash_out',
     INITIAL_CASH_EXPENSES
   );
+  const [cashClosures, setCashClosures] = usePersistentState<CashClosure[]>(
+    'gc_cash_closures',
+    []
+  );
 
-  // BCV sync status
-  const [bcvStatus, setBcvStatus] = useState<'loading' | 'connected' | 'manual'>('loading');
-  const [bcvUpdatedAt, setBcvUpdatedAt] = useState('');
-  const [isSyncingBcv, setIsSyncingBcv] = useState(false);
+  // Phase 2 RBAC & Audit state
+  const [userRole, setUserRole] = useState<UserRole>('admin');
+  const [phase2Ready, setPhase2Ready] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [userRoles, setUserRoles] = useState<UserRoleEntry[]>([]);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
 
   // Navigation & transient UI state
   const [activeTab, setActiveTab] = useState<TabId>('inicio');
@@ -185,6 +223,7 @@ export default function App() {
   // Drawers
   const [rateDrawerOpen, setRateDrawerOpen] = useState(false);
   const [cashDrawerOpen, setCashDrawerOpen] = useState(false);
+  const [reportsDrawerOpen, setReportsDrawerOpen] = useState(false);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
   const [posDrawerOpen, setPosDrawerOpen] = useState(false);
 
@@ -260,83 +299,108 @@ export default function App() {
     [showToast]
   );
 
-  // Live BCV rate fetch
-  const fetchBcvRate = useCallback(
-    async (silent = false) => {
-      setIsSyncingBcv(true);
-      try {
-        const res = await fetch('https://ve.dolarapi.com/v1/dolares/oficial');
-        if (!res.ok) throw new Error('API BCV error');
-        const data = await res.json();
-        const rate = Number(data?.promedio || data?.venta || data?.compra);
-        if (!rate || Number.isNaN(rate)) throw new Error('Invalid rate');
-        setExchangeRate(rate);
-        setBcvStatus('connected');
-        setBcvUpdatedAt(`${getCurrentDateStr()} ${getCurrentTimeStr()}`);
-        if (!silent) {
-          playWorkshopSound('success', soundEnabled);
-          showToast(`Tasa BCV sincronizada: ${rate.toFixed(2)} Bs/$`);
-        }
-      } catch {
-        setBcvStatus('manual');
-        if (!silent) {
-          showToast('No se pudo conectar al BCV. Puedes ajustar la tasa manualmente.', 'error');
-        }
-      } finally {
-        setIsSyncingBcv(false);
-      }
-    },
-    [setExchangeRate, showToast, soundEnabled]
-  );
+  // Live BCV rate sync (extracted hook)
+  const {
+    bcvStatus,
+    bcvUpdatedAt,
+    isSyncingBcv,
+    fetchBcvRate,
+    markManualRate,
+    restoreStatusSnapshot,
+  } = useBcvRate({
+    isAuthenticated,
+    soundEnabled,
+    setExchangeRate,
+    showToast,
+  });
 
-  useEffect(() => {
-    if (isAuthenticated) {
-      fetchBcvRate(true);
-    }
-  }, [isAuthenticated, fetchBcvRate]);
+  const canManageConfig = userRole === 'admin';
+  const canAccessCash = userRole === 'admin' || userRole === 'caja';
+  const canViewReports = userRole === 'admin' || userRole === 'caja';
 
   const [isCheckingSession, setIsCheckingSession] = useState(isSupabaseConfigured);
 
   const runCloudSync = useCallback(
-    (task: Promise<void>) => {
+    (task: Promise<void>, rollback?: () => void) => {
       if (!isSupabaseConfigured) return;
       task.catch((err) => {
+        if (rollback) {
+          rollback();
+        }
         console.error('[Supabase sync error]', err);
-        showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        showToast(
+          rollback
+            ? `Supabase (cambio revertido): ${formatSupabaseError(err)}`
+            : `Supabase: ${formatSupabaseError(err)}`,
+          'error'
+        );
       });
     },
     [showToast]
   );
 
-  const hydrateFromSupabase = useCallback(async () => {
+  const loadAuditAndRoles = useCallback(async () => {
     if (!isSupabaseConfigured || !supabase) return;
+    setIsLoadingAudit(true);
     try {
-      const data = await fetchAllWorkshopData();
-      setWorkshopConfig(data.workshopConfig);
-      setExchangeRate(data.exchangeRate);
-      setInventory(data.inventory);
-      setClients(data.clients);
-      setQuotes(data.quotes);
-      setOrders(data.orders);
-      setDispatches(data.dispatches);
-      setCashMovements(data.cashMovements);
-      setCashExpenses(data.cashExpenses);
+      const [logs, roles] = await Promise.all([fetchAuditLogs(100), fetchUserRoles()]);
+      setAuditLogs(logs);
+      setUserRoles(roles);
     } catch (err) {
-      console.error('[Supabase load error]', err);
-      showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+      console.warn('[audit/roles load error]', err);
+    } finally {
+      setIsLoadingAudit(false);
     }
-  }, [
-    setWorkshopConfig,
-    setExchangeRate,
-    setInventory,
-    setClients,
-    setQuotes,
-    setOrders,
-    setDispatches,
-    setCashMovements,
-    setCashExpenses,
-    showToast,
-  ]);
+  }, []);
+
+  const hydrateFromSupabase = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!isSupabaseConfigured || !supabase) return;
+      const silent = Boolean(options?.silent);
+      try {
+        const [data, roleInfo] = await Promise.all([
+          fetchAllWorkshopData(),
+          fetchCurrentUserRole(),
+        ]);
+        setWorkshopConfig(data.workshopConfig);
+        setExchangeRate(data.exchangeRate);
+        setInventory(data.inventory);
+        setClients(data.clients);
+        setQuotes(data.quotes);
+        setOrders(data.orders);
+        setDispatches(data.dispatches);
+        setCashMovements(data.cashMovements);
+        setCashExpenses(data.cashExpenses);
+        setCashClosures(data.cashClosures);
+        setUserRole(roleInfo.role);
+        setPhase2Ready(roleInfo.phase2Ready);
+        if (!silent && data.phase1Ready === false) {
+          showToast(
+            'Ejecuta supabase/migrations/20261228_phase1_integrity.sql en Supabase para activar cierres seguros y transacciones atómicas.',
+            'error'
+          );
+        }
+      } catch (err) {
+        console.error('[Supabase load error]', err);
+        if (!silent) {
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        }
+      }
+    },
+    [
+      setWorkshopConfig,
+      setExchangeRate,
+      setInventory,
+      setClients,
+      setQuotes,
+      setOrders,
+      setDispatches,
+      setCashMovements,
+      setCashExpenses,
+      setCashClosures,
+      showToast,
+    ]
+  );
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
@@ -374,6 +438,14 @@ export default function App() {
       listener.subscription.unsubscribe();
     };
   }, [setIsAuthenticated, hydrateFromSupabase]);
+
+  // Real-time multi-device sync via Supabase Realtime
+  useEffect(() => {
+    if (!isAuthenticated || !isSupabaseConfigured || !supabase) return;
+    return subscribeToWorkshopRealtime(() => {
+      void hydrateFromSupabase({ silent: true });
+    });
+  }, [isAuthenticated, hydrateFromSupabase]);
 
   // Auth handlers & 6-hour inactivity timeout
   const handleLogin = () => {
@@ -474,26 +546,68 @@ export default function App() {
   // ==================== BUSINESS LOGIC HANDLERS ====================
 
   const handleSaveManualRate = (rate: number) => {
+    const prevRate = exchangeRate;
+    const prevStatus = bcvStatus;
+    const prevUpdatedAt = bcvUpdatedAt;
     setExchangeRate(rate);
-    setBcvStatus('manual');
-    setBcvUpdatedAt(`${getCurrentDateStr()} ${getCurrentTimeStr()} (Manual)`);
+    markManualRate();
     setRateDrawerOpen(false);
-    runCloudSync(saveConfigToDb(workshopConfig, rate));
+    runCloudSync(saveConfigToDb(workshopConfig, rate), () => {
+      setExchangeRate(prevRate);
+      restoreStatusSnapshot(prevStatus, prevUpdatedAt);
+    });
     playWorkshopSound('success', soundEnabled);
     showToast(`Tasa actualizada manualmente a ${rate.toFixed(2)} Bs/$`);
   };
 
   const handleSaveConfig = (next: WorkshopConfig) => {
+    if (!canManageConfig) {
+      showToast('Solo un administrador puede modificar la configuración del taller.', 'error');
+      return;
+    }
+    const prevConfig = workshopConfig;
     setWorkshopConfig(next);
     setConfigDrawerOpen(false);
-    runCloudSync(saveConfigToDb(next, exchangeRate));
+    runCloudSync(saveConfigToDb(next, exchangeRate), () => {
+      setWorkshopConfig(prevConfig);
+    });
+    void logAuditEvent({
+      action: 'Configuración actualizada',
+      entityType: 'workshop_config',
+      entityId: 'main',
+    });
     playWorkshopSound('success', soundEnabled);
     showToast('Datos del taller y técnicos actualizados');
   };
 
+  const handleUpdateUserRole = (userId: string, email: string, role: UserRole) => {
+    if (!canManageConfig) {
+      showToast('Solo un administrador puede cambiar roles.', 'error');
+      return;
+    }
+    const prevRoles = userRoles;
+    setUserRoles((prev) => prev.map((r) => (r.userId === userId ? { ...r, role } : r)));
+    runCloudSync(
+      (async () => {
+        await updateUserRoleInDb(userId, role);
+        await logAuditEvent({
+          action: `Rol cambiado a ${role.toUpperCase()}`,
+          entityType: 'user_roles',
+          entityId: userId,
+          details: { email, role },
+        });
+        await loadAuditAndRoles();
+      })(),
+      () => {
+        setUserRoles(prevRoles);
+      }
+    );
+    showToast(`Rol de ${email || 'usuario'} actualizado a ${role.toUpperCase()}`);
+  };
+
   const handleExportBackup = () => {
     const backup: WorkshopBackup = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       workshopConfig,
       exchangeRate,
@@ -504,6 +618,7 @@ export default function App() {
       dispatches,
       cashMovements,
       cashExpenses,
+      cashClosures,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -532,6 +647,19 @@ export default function App() {
           confirmLabel: 'Restaurar respaldo',
           tone: 'primary',
           onConfirm: () => {
+            const snapshot = {
+              workshopConfig,
+              exchangeRate,
+              inventory,
+              clients,
+              quotes,
+              orders,
+              dispatches,
+              cashMovements,
+              cashExpenses,
+              cashClosures,
+            };
+
             const nextConfig = parsed.workshopConfig
               ? { ...DEFAULT_WORKSHOP_CONFIG, ...parsed.workshopConfig }
               : workshopConfig;
@@ -550,6 +678,9 @@ export default function App() {
             const nextCashOut = Array.isArray(parsed.cashExpenses)
               ? parsed.cashExpenses
               : cashExpenses;
+            const nextClosures = Array.isArray(parsed.cashClosures)
+              ? parsed.cashClosures
+              : cashClosures;
 
             setWorkshopConfig(nextConfig);
             setExchangeRate(nextRate);
@@ -560,6 +691,7 @@ export default function App() {
             setDispatches(nextDispatches);
             setCashMovements(nextCashIn);
             setCashExpenses(nextCashOut);
+            setCashClosures(nextClosures);
 
             runCloudSync(
               syncAllDataToDb({
@@ -572,10 +704,32 @@ export default function App() {
                 dispatches: nextDispatches,
                 cashMovements: nextCashIn,
                 cashExpenses: nextCashOut,
-              })
+                cashClosures: nextClosures,
+              }),
+              () => {
+                setWorkshopConfig(snapshot.workshopConfig);
+                setExchangeRate(snapshot.exchangeRate);
+                setInventory(snapshot.inventory);
+                setClients(snapshot.clients);
+                setQuotes(snapshot.quotes);
+                setOrders(snapshot.orders);
+                setDispatches(snapshot.dispatches);
+                setCashMovements(snapshot.cashMovements);
+                setCashExpenses(snapshot.cashExpenses);
+                setCashClosures(snapshot.cashClosures);
+              }
             );
 
             setConfigDrawerOpen(false);
+            void logAuditEvent({
+              action: 'Respaldo JSON restaurado',
+              entityType: 'backup',
+              details: {
+                inventory: nextInventory.length,
+                clients: nextClients.length,
+                dispatches: nextDispatches.length,
+              },
+            });
             playWorkshopSound('success', soundEnabled);
             showToast('Respaldo restaurado correctamente');
           },
@@ -593,14 +747,20 @@ export default function App() {
     method: NonCreditPaymentMethod;
     amountUsd: number;
   }) => {
+    const prevExpenses = cashExpenses;
     const created: CashExpense = {
       id: `exp-${Date.now()}`,
       date: getCurrentDateStr(),
+      entryDate: getTodayIsoDate(),
       time: getCurrentTimeStr(),
+      exchangeRate,
+      closureId: null,
       ...payload,
     };
     setCashExpenses((prev) => [created, ...prev]);
-    runCloudSync(saveCashExpenseToDb(created));
+    runCloudSync(saveCashExpenseToDb(created), () => {
+      setCashExpenses(prevExpenses);
+    });
     playWorkshopSound('success', soundEnabled);
     triggerHaptic(15);
     showToast(`Gasto registrado: -${formatUsd(payload.amountUsd)}`);
@@ -613,8 +773,17 @@ export default function App() {
       confirmLabel: 'Eliminar gasto',
       tone: 'danger',
       onConfirm: () => {
+        const prevExpenses = cashExpenses;
         setCashExpenses((prev) => prev.filter((e) => e.id !== expense.id));
-        runCloudSync(deleteCashExpenseFromDb(expense.id));
+        runCloudSync(deleteCashExpenseFromDb(expense.id), () => {
+          setCashExpenses(prevExpenses);
+        });
+        void logAuditEvent({
+          action: 'Gasto de caja eliminado',
+          entityType: 'cash_expenses',
+          entityId: expense.id,
+          details: { concept: expense.concept, amountUsd: expense.amountUsd },
+        });
         showToast('Gasto eliminado de caja');
       },
     });
@@ -622,16 +791,69 @@ export default function App() {
 
   const handleResetCashDay = () => {
     setConfirmState({
-      title: 'Cerrar jornada de caja',
+      title: 'Archivar y cerrar jornada de caja',
       description:
-        'Se limpiarán los movimientos de ingresos y gastos de la jornada actual para iniciar un nuevo turno en cero. Exporta un CSV si deseas guardar el detalle.',
-      confirmLabel: 'Cerrar jornada',
-      tone: 'danger',
+        'Se generará un acta de cierre (CIE) con el resumen por método de pago y los movimientos quedarán archivados en la pestaña Cierres sin borrarse del historial. La caja abierta quedará en cero para el próximo turno.',
+      confirmLabel: 'Archivar y cerrar',
+      tone: 'primary',
       onConfirm: () => {
+        if (isSupabaseConfigured) {
+          if (!isPhase1SchemaReady()) {
+            showToast(
+              'Ejecuta supabase/migrations/20261228_phase1_integrity.sql en Supabase para cerrar caja sin borrar historial.',
+              'error'
+            );
+            return;
+          }
+          void closeCashDayAtomic(exchangeRate)
+            .then((closure) => {
+              setCashClosures((prev) => [closure, ...prev]);
+              setCashMovements([]);
+              setCashExpenses([]);
+              void logAuditEvent({
+                action: 'Cierre de caja archivado',
+                entityType: 'cash_closures',
+                entityId: closure.id,
+                details: { netUsd: closure.netUsd, movements: closure.movementsCount },
+              });
+              playWorkshopSound('success', soundEnabled);
+              triggerStamp('CERRADO', closure.id, 'emerald');
+              showToast(`Jornada archivada como ${closure.id}. Historial preservado.`);
+            })
+            .catch((err) => {
+              console.error('[Supabase closeCashDay error]', err);
+              showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+            });
+          return;
+        }
+
+        // Local-only mode: still archive shift into cashClosures (non-destructive)
+        const closureId = nextSequentialId(
+          'CIE',
+          cashClosures.map((c) => c.id),
+          4,
+          0
+        );
+        const totalInUsd = cashMovements.reduce((s, m) => s + Number(m.amountUsd || 0), 0);
+        const totalOutUsd = cashExpenses.reduce((s, e) => s + Number(e.amountUsd || 0), 0);
+        const localClosure: CashClosure = {
+          id: closureId,
+          closedAt: new Date().toISOString(),
+          exchangeRate,
+          totalInUsd,
+          totalOutUsd,
+          netUsd: totalInUsd - totalOutUsd,
+          movementsCount: cashMovements.length,
+          expensesCount: cashExpenses.length,
+          breakdown: cashSummaryByMethod.filter((b) => b.inUsd > 0 || b.outUsd > 0),
+          notes: '',
+        };
+        setCashClosures((prev) => [localClosure, ...prev]);
         setCashMovements([]);
         setCashExpenses([]);
-        runCloudSync(clearCashDayFromDb());
-        showToast('Jornada cerrada. Caja lista para el próximo turno');
+        playWorkshopSound('success', soundEnabled);
+        triggerStamp('CERRADO', localClosure.id, 'emerald');
+        showToast(`Jornada archivada como ${localClosure.id}. Caja lista para el próximo turno.`);
       },
     });
   };
@@ -644,12 +866,54 @@ export default function App() {
   }) => {
     const totalUsd = calcItemsTotal(payload.cart);
     const isCredit = payload.paymentMethod === 'Crédito';
-    const entryDateStr = isoDateToDisplayDate(payload.dateIso);
+    const entryDateIso = payload.dateIso || getTodayIsoDate();
+    const entryDateStr = isoDateToDisplayDate(entryDateIso);
     const entryTimeStr = getCurrentTimeStr();
     const client =
       payload.clientId === 'mostrador'
         ? null
         : clients.find((c) => c.id === payload.clientId) || null;
+
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void confirmPosSaleAtomic({
+        clientId: payload.clientId,
+        paymentMethod: payload.paymentMethod,
+        exchangeRate,
+        totalUsd,
+        entryDate: entryDateIso,
+        dateDisplay: entryDateStr,
+        timeStr: entryTimeStr,
+        items: payload.cart.map((it) => ({ ...it })),
+      })
+        .then((res) => {
+          if (res.inventory.length > 0) {
+            setInventory((prev) =>
+              prev.map((inv) => res.inventory.find((u) => u.id === inv.id) || inv)
+            );
+          }
+          setDispatches((prev) => [res.note, ...prev]);
+          if (res.client) {
+            setClients((prev) => prev.map((c) => (c.id === res.client!.id ? res.client! : c)));
+          }
+          if (res.movement) {
+            setCashMovements((prev) => [res.movement!, ...prev]);
+          }
+          setPosDrawerOpen(false);
+          setPrintableDoc({ kind: 'note', data: res.note });
+          triggerStamp('VENDIDO', res.note.id, 'emerald');
+          showToast(`Venta rápida completada → Nota ${res.note.id}`);
+        })
+        .catch((err) => {
+          console.error('[Supabase pos sale error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevInventory = inventory;
+    const prevDispatches = dispatches;
+    const prevClients = clients;
+    const prevCashMovements = cashMovements;
 
     const updatedInventoryItems = inventory
       .map((inv) => {
@@ -664,7 +928,6 @@ export default function App() {
         return bought ? { ...inv, stock: Math.max(0, inv.stock - bought.qty) } : inv;
       })
     );
-    runCloudSync(saveInventoryItemsToDb(updatedInventoryItems));
 
     const newNoteId = nextSequentialId(
       'NE',
@@ -682,6 +945,7 @@ export default function App() {
       machinery: 'Venta Directa de Repuestos',
       technician: 'Mostrador / Almacén',
       date: `${entryDateStr}, ${entryTimeStr}`,
+      entryDate: entryDateIso,
       paymentMethod: payload.paymentMethod,
       exchangeRate,
       totalUsd,
@@ -690,29 +954,47 @@ export default function App() {
       totalBs: totalUsd * exchangeRate,
       items: payload.cart.map((it) => ({ ...it })),
     };
-
     setDispatches((prev) => [newNote, ...prev]);
-    runCloudSync(saveDeliveryNoteToDb(newNote));
 
+    let updatedClient: Client | null = null;
+    let movement: CashMovement | null = null;
     if (isCredit && client) {
-      const updatedClient: Client = {
+      updatedClient = {
         ...client,
         balanceUsd: Number((client.balanceUsd + totalUsd).toFixed(2)),
       };
-      setClients((prev) => prev.map((c) => (c.id === client.id ? updatedClient : c)));
-      runCloudSync(saveClientToDb(updatedClient));
+      setClients((prev) => prev.map((c) => (c.id === client.id ? updatedClient! : c)));
     } else {
-      const movement: CashMovement = {
+      movement = {
         id: `mov-${Date.now()}`,
         date: entryDateStr,
+        entryDate: entryDateIso,
         time: entryTimeStr,
         concept: `Venta Mostrador ${newNote.id} (${newNote.clientName})`,
         method: payload.paymentMethod as NonCreditPaymentMethod,
         amountUsd: totalUsd,
+        clientId: client?.id || null,
+        referenceId: newNote.id,
+        exchangeRate,
+        closureId: null,
       };
-      setCashMovements((prev) => [movement, ...prev]);
-      runCloudSync(saveCashMovementToDb(movement));
+      setCashMovements((prev) => [movement!, ...prev]);
     }
+
+    runCloudSync(
+      (async () => {
+        await saveInventoryItemsToDb(updatedInventoryItems);
+        await saveDeliveryNoteToDb(newNote);
+        if (updatedClient) await saveClientToDb(updatedClient);
+        if (movement) await saveCashMovementToDb(movement);
+      })(),
+      () => {
+        setInventory(prevInventory);
+        setDispatches(prevDispatches);
+        setClients(prevClients);
+        setCashMovements(prevCashMovements);
+      }
+    );
 
     setPosDrawerOpen(false);
     setPrintableDoc({ kind: 'note', data: newNote });
@@ -734,6 +1016,7 @@ export default function App() {
     if (payload.editingId) {
       const existing = quotes.find((q) => q.id === payload.editingId);
       if (existing) {
+        const prevQuotes = quotes;
         const updated: Quote = {
           ...existing,
           clientId: client.id,
@@ -743,40 +1026,105 @@ export default function App() {
           notes: payload.notes,
           status: payload.status,
           items: payload.items,
+          exchangeRate: existing.exchangeRate ?? exchangeRate,
         };
         setQuotes((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
-        runCloudSync(saveQuoteToDb(updated));
+        runCloudSync(saveQuoteToDb(updated), () => {
+          setQuotes(prevQuotes);
+        });
       }
+      setQuoteDrawerOpen(false);
+      setEditingQuote(null);
+      playWorkshopSound('success', soundEnabled);
       showToast(`Cotización ${payload.editingId} actualizada`);
-    } else {
-      const id = nextSequentialId(
-        'COT',
-        quotes.map((q) => q.id),
-        3,
-        0
-      );
-      const created: Quote = {
-        id,
-        clientId: client.id,
-        clientName: client.name,
-        clientPhone: client.phone,
-        machinery: payload.machinery,
-        date: getCurrentDateStr(),
-        status: payload.status,
-        notes: payload.notes,
-        items: payload.items,
-      };
-      setQuotes((prev) => [created, ...prev]);
-      runCloudSync(saveQuoteToDb(created));
-      showToast(`Cotización ${created.id} creada`);
+      return;
     }
 
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void getNextDocIdFromDb('COT')
+        .then(async (id) => {
+          const created: Quote = {
+            id,
+            clientId: client.id,
+            clientName: client.name,
+            clientPhone: client.phone,
+            machinery: payload.machinery,
+            date: getCurrentDateStr(),
+            entryDate: getTodayIsoDate(),
+            exchangeRate,
+            status: payload.status,
+            notes: payload.notes,
+            items: payload.items,
+          };
+          await saveQuoteToDb(created);
+          setQuotes((prev) => [created, ...prev]);
+          setQuoteDrawerOpen(false);
+          setEditingQuote(null);
+          playWorkshopSound('success', soundEnabled);
+          showToast(`Cotización ${created.id} creada`);
+        })
+        .catch((err) => {
+          console.error('[Supabase create quote error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevQuotes = quotes;
+    const id = nextSequentialId(
+      'COT',
+      quotes.map((q) => q.id),
+      3,
+      0
+    );
+    const created: Quote = {
+      id,
+      clientId: client.id,
+      clientName: client.name,
+      clientPhone: client.phone,
+      machinery: payload.machinery,
+      date: getCurrentDateStr(),
+      entryDate: getTodayIsoDate(),
+      exchangeRate,
+      status: payload.status,
+      notes: payload.notes,
+      items: payload.items,
+    };
+    setQuotes((prev) => [created, ...prev]);
+    runCloudSync(saveQuoteToDb(created), () => {
+      setQuotes(prevQuotes);
+    });
     setQuoteDrawerOpen(false);
     setEditingQuote(null);
     playWorkshopSound('success', soundEnabled);
+    showToast(`Cotización ${created.id} creada`);
   };
 
   const handleDuplicateQuote = (quote: Quote) => {
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void getNextDocIdFromDb('COT')
+        .then(async (id) => {
+          const duplicated: Quote = {
+            ...quote,
+            id,
+            date: getCurrentDateStr(),
+            entryDate: getTodayIsoDate(),
+            exchangeRate,
+            status: 'Borrador',
+            items: quote.items.map((it, idx) => ({ ...it, id: `dup-${Date.now()}-${idx}` })),
+          };
+          await saveQuoteToDb(duplicated);
+          setQuotes((prev) => [duplicated, ...prev]);
+          showToast(`Cotización duplicada como ${duplicated.id}`);
+        })
+        .catch((err) => {
+          console.error('[Supabase duplicate quote error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevQuotes = quotes;
     const id = nextSequentialId(
       'COT',
       quotes.map((q) => q.id),
@@ -787,11 +1135,15 @@ export default function App() {
       ...quote,
       id,
       date: getCurrentDateStr(),
+      entryDate: getTodayIsoDate(),
+      exchangeRate,
       status: 'Borrador',
       items: quote.items.map((it, idx) => ({ ...it, id: `dup-${Date.now()}-${idx}` })),
     };
     setQuotes((prev) => [duplicated, ...prev]);
-    runCloudSync(saveQuoteToDb(duplicated));
+    runCloudSync(saveQuoteToDb(duplicated), () => {
+      setQuotes(prevQuotes);
+    });
     showToast(`Cotización duplicada como ${duplicated.id}`);
   };
 
@@ -802,8 +1154,17 @@ export default function App() {
       confirmLabel: 'Eliminar',
       tone: 'danger',
       onConfirm: () => {
+        const prevQuotes = quotes;
         setQuotes((prev) => prev.filter((q) => q.id !== quote.id));
-        runCloudSync(deleteQuoteFromDb(quote.id));
+        runCloudSync(deleteQuoteFromDb(quote.id), () => {
+          setQuotes(prevQuotes);
+        });
+        void logAuditEvent({
+          action: 'Cotización eliminada',
+          entityType: 'quotes',
+          entityId: quote.id,
+          details: { clientName: quote.clientName },
+        });
         showToast(`Cotización ${quote.id} eliminada`);
       },
     });
@@ -816,12 +1177,56 @@ export default function App() {
     method: NonCreditPaymentMethod;
     depositDateIso?: string;
   }) => {
+    const orderEntryDate = getTodayIsoDate();
+    const orderDateDisplay = getCurrentDateStr();
+    const depositEntryDate = payload.depositDateIso || getTodayIsoDate();
+    const depositDateStr = isoDateToDisplayDate(depositEntryDate);
+    const entryTimeStr = getCurrentTimeStr();
+
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void approveQuoteAtomic({
+        quoteId: payload.quote.id,
+        technician: payload.technician || 'Sin asignar',
+        depositUsd: payload.depositUsd,
+        method: payload.method,
+        exchangeRate,
+        orderDateDisplay,
+        orderEntryDate,
+        depositDateDisplay: depositDateStr,
+        depositEntryDate,
+        timeStr: entryTimeStr,
+      })
+        .then((res) => {
+          setQuotes((prev) => prev.map((q) => (q.id === res.quote.id ? res.quote : q)));
+          setOrders((prev) => [res.order, ...prev]);
+          if (res.client) {
+            setClients((prev) => prev.map((c) => (c.id === res.client!.id ? res.client! : c)));
+          }
+          if (res.movement) {
+            setCashMovements((prev) => [res.movement!, ...prev]);
+          }
+          setQuoteToApprove(null);
+          setActiveTab('taller');
+          triggerStamp('APROBADO', `${res.order.id} • A TALLER`, 'emerald');
+          showToast(`Cotización aprobada → Orden ${res.order.id} enviada a Taller`);
+        })
+        .catch((err) => {
+          console.error('[Supabase approve quote error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevQuotes = quotes;
+    const prevOrders = orders;
+    const prevClients = clients;
+    const prevCashMovements = cashMovements;
+
     const existingOrderIds = [
       ...orders.map((o) => o.id),
       ...dispatches.map((d) => d.orderId),
     ];
     const newOrderId = nextSequentialId('OT', existingOrderIds, 3, 100);
-    const depositDateStr = isoDateToDisplayDate(payload.depositDateIso);
 
     const newOrder: WorkshopOrder = {
       id: newOrderId,
@@ -831,7 +1236,8 @@ export default function App() {
       clientPhone: payload.quote.clientPhone,
       machinery: payload.quote.machinery,
       technician: payload.technician || 'Sin asignar',
-      date: getCurrentDateStr(),
+      date: orderDateDisplay,
+      entryDate: orderEntryDate,
       status: 'Recibido',
       notes: payload.quote.notes,
       items: payload.quote.items.map((it) => ({ ...it })),
@@ -868,28 +1274,40 @@ export default function App() {
       setClients((prev) => prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)));
     }
 
+    const movement: CashMovement | null =
+      payload.depositUsd > 0
+        ? {
+            id: `mov-${Date.now()}`,
+            date: depositDateStr,
+            entryDate: depositEntryDate,
+            time: entryTimeStr,
+            concept: `Anticipo ${newOrderId} (${payload.quote.clientName})`,
+            method: payload.method,
+            amountUsd: payload.depositUsd,
+            clientId: payload.quote.clientId || null,
+            referenceId: newOrderId,
+            exchangeRate,
+            closureId: null,
+          }
+        : null;
+    if (movement) {
+      setCashMovements((prev) => [movement, ...prev]);
+    }
+
     runCloudSync(
       (async () => {
-        if (updatedClient) {
-          await saveClientToDb(updatedClient);
-        }
+        if (updatedClient) await saveClientToDb(updatedClient);
         await saveQuoteToDb(approvedQuote);
         await saveOrderToDb(newOrder);
-      })()
+        if (movement) await saveCashMovementToDb(movement);
+      })(),
+      () => {
+        setQuotes(prevQuotes);
+        setOrders(prevOrders);
+        setClients(prevClients);
+        setCashMovements(prevCashMovements);
+      }
     );
-
-    if (payload.depositUsd > 0) {
-      const movement: CashMovement = {
-        id: `mov-${Date.now()}`,
-        date: depositDateStr,
-        time: getCurrentTimeStr(),
-        concept: `Anticipo ${newOrderId} (${payload.quote.clientName})`,
-        method: payload.method,
-        amountUsd: payload.depositUsd,
-      };
-      setCashMovements((prev) => [movement, ...prev]);
-      runCloudSync(saveCashMovementToDb(movement));
-    }
 
     setQuoteToApprove(null);
     setActiveTab('taller');
@@ -900,6 +1318,7 @@ export default function App() {
   const handleAdvanceOrder = (orderId: string) => {
     const order = orders.find((o) => o.id === orderId);
     if (order) {
+      const prevOrders = orders;
       const nextStatus: WorkshopOrder['status'] =
         order.status === 'Recibido'
           ? 'En Proceso'
@@ -908,7 +1327,9 @@ export default function App() {
           : order.status;
       const updated: WorkshopOrder = { ...order, status: nextStatus };
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      runCloudSync(saveOrderToDb(updated), () => {
+        setOrders(prevOrders);
+      });
     }
     playWorkshopSound('success', soundEnabled);
     triggerHaptic(18);
@@ -918,6 +1339,7 @@ export default function App() {
   const handleRevertOrder = (orderId: string) => {
     const order = orders.find((o) => o.id === orderId);
     if (order) {
+      const prevOrders = orders;
       const prevStatus: WorkshopOrder['status'] =
         order.status === 'Listo para Despacho'
           ? 'En Proceso'
@@ -926,7 +1348,9 @@ export default function App() {
           : order.status;
       const updated: WorkshopOrder = { ...order, status: prevStatus };
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      runCloudSync(saveOrderToDb(updated), () => {
+        setOrders(prevOrders);
+      });
     }
     playWorkshopSound('click', soundEnabled);
     showToast(`Orden ${orderId} devuelta a la etapa anterior`);
@@ -935,9 +1359,12 @@ export default function App() {
   const handleUpdateOrderTechnician = (orderId: string, tech: string) => {
     const order = orders.find((o) => o.id === orderId);
     if (order) {
+      const prevOrders = orders;
       const updated = { ...order, technician: tech };
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      runCloudSync(saveOrderToDb(updated), () => {
+        setOrders(prevOrders);
+      });
     }
     showToast(`Técnico asignado: ${tech}`);
   };
@@ -945,9 +1372,12 @@ export default function App() {
   const handleAddOrderExtra = (orderId: string, item: LineItem) => {
     const order = orders.find((o) => o.id === orderId);
     if (order) {
+      const prevOrders = orders;
       const updated = { ...order, items: [...order.items, item] };
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      runCloudSync(saveOrderToDb(updated), () => {
+        setOrders(prevOrders);
+      });
     }
     playWorkshopSound('success', soundEnabled);
     showToast(`Extra agregado a ${orderId}`);
@@ -956,9 +1386,12 @@ export default function App() {
   const handleRemoveOrderItem = (orderId: string, itemId: string) => {
     const order = orders.find((o) => o.id === orderId);
     if (order && order.items.length > 1) {
+      const prevOrders = orders;
       const updated = { ...order, items: order.items.filter((it) => it.id !== itemId) };
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      runCloudSync(saveOrderToDb(updated), () => {
+        setOrders(prevOrders);
+      });
     }
   };
 
@@ -970,7 +1403,36 @@ export default function App() {
   ) => {
     const order = orders.find((o) => o.id === orderId);
     if (!order) return;
-    const depositDateStr = isoDateToDisplayDate(dateIso);
+    const entryDateIso = dateIso || getTodayIsoDate();
+    const depositDateStr = isoDateToDisplayDate(entryDateIso);
+    const entryTimeStr = getCurrentTimeStr();
+
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void addOrderDepositAtomic({
+        orderId,
+        amountUsd,
+        method,
+        exchangeRate,
+        entryDate: entryDateIso,
+        dateDisplay: depositDateStr,
+        timeStr: entryTimeStr,
+      })
+        .then((res) => {
+          setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+          setCashMovements((prev) => [res.movement, ...prev]);
+          playWorkshopSound('success', soundEnabled);
+          triggerHaptic(18);
+          showToast(`Abono de ${formatUsd(amountUsd)} registrado en ${orderId}`);
+        })
+        .catch((err) => {
+          console.error('[Supabase order deposit error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevOrders = orders;
+    const prevCashMovements = cashMovements;
     const updatedOrder: WorkshopOrder = {
       ...order,
       deposits: [
@@ -981,15 +1443,28 @@ export default function App() {
     const movement: CashMovement = {
       id: `mov-${Date.now()}`,
       date: depositDateStr,
-      time: getCurrentTimeStr(),
+      entryDate: entryDateIso,
+      time: entryTimeStr,
       concept: `Abono ${orderId} (${order.clientName})`,
       method,
       amountUsd,
+      clientId: order.clientId || null,
+      referenceId: orderId,
+      exchangeRate,
+      closureId: null,
     };
     setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
     setCashMovements((prev) => [movement, ...prev]);
-    runCloudSync(saveOrderToDb(updatedOrder));
-    runCloudSync(saveCashMovementToDb(movement));
+    runCloudSync(
+      (async () => {
+        await saveOrderToDb(updatedOrder);
+        await saveCashMovementToDb(movement);
+      })(),
+      () => {
+        setOrders(prevOrders);
+        setCashMovements(prevCashMovements);
+      }
+    );
     playWorkshopSound('success', soundEnabled);
     triggerHaptic(18);
     showToast(`Abono de ${formatUsd(amountUsd)} registrado en ${orderId}`);
@@ -1002,12 +1477,34 @@ export default function App() {
   ) => {
     const order = orders.find((o) => o.id === orderId);
     if (order) {
-      const updated: WorkshopOrder = {
+      const prevOrders = orders;
+      const optimistic: WorkshopOrder = {
         ...order,
         photos: { ...order.photos, [type]: dataUrl },
       };
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
-      runCloudSync(saveOrderToDb(updated));
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? optimistic : o)));
+
+      runCloudSync(
+        (async () => {
+          if (dataUrl) {
+            const storedUrl = await uploadOrderPhotoToStorage(orderId, type, dataUrl);
+            const finalOrder: WorkshopOrder = {
+              ...order,
+              photos: { ...order.photos, [type]: storedUrl },
+            };
+            if (storedUrl !== dataUrl) {
+              setOrders((prev) => prev.map((o) => (o.id === orderId ? finalOrder : o)));
+            }
+            await saveOrderToDb(finalOrder);
+          } else {
+            await deleteOrderPhotoFromStorage(orderId, type);
+            await saveOrderToDb(optimistic);
+          }
+        })(),
+        () => {
+          setOrders(prevOrders);
+        }
+      );
     }
     showToast(
       dataUrl
@@ -1024,6 +1521,8 @@ export default function App() {
       showToast(`Stock insuficiente de ${part.name} (disponible: ${part.stock})`, 'error');
       return;
     }
+    const prevInventory = inventory;
+    const prevOrders = orders;
     const updatedPart: InventoryItem = { ...part, stock: part.stock - qty };
     const updatedOrder: WorkshopOrder = {
       ...order,
@@ -1040,8 +1539,16 @@ export default function App() {
     };
     setInventory((prev) => prev.map((i) => (i.id === part.id ? updatedPart : i)));
     setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
-    runCloudSync(saveInventoryItemToDb(updatedPart));
-    runCloudSync(saveOrderToDb(updatedOrder));
+    runCloudSync(
+      (async () => {
+        await saveInventoryItemToDb(updatedPart);
+        await saveOrderToDb(updatedOrder);
+      })(),
+      () => {
+        setInventory(prevInventory);
+        setOrders(prevOrders);
+      }
+    );
     playWorkshopSound('success', soundEnabled);
     showToast(`Descontado ${qty}x ${part.name} del almacén`);
   };
@@ -1049,19 +1556,31 @@ export default function App() {
   const handleRemoveConsumption = (orderId: string, entry: InternalConsumption) => {
     const part = inventory.find((i) => i.id === entry.inventoryId);
     const order = orders.find((o) => o.id === orderId);
+    const prevInventory = inventory;
+    const prevOrders = orders;
+    let updatedPart: InventoryItem | null = null;
+    let updatedOrder: WorkshopOrder | null = null;
     if (part) {
-      const updatedPart: InventoryItem = { ...part, stock: part.stock + entry.qty };
-      setInventory((prev) => prev.map((i) => (i.id === entry.inventoryId ? updatedPart : i)));
-      runCloudSync(saveInventoryItemToDb(updatedPart));
+      updatedPart = { ...part, stock: part.stock + entry.qty };
+      setInventory((prev) => prev.map((i) => (i.id === entry.inventoryId ? updatedPart! : i)));
     }
     if (order) {
-      const updatedOrder: WorkshopOrder = {
+      updatedOrder = {
         ...order,
         internalConsumption: order.internalConsumption.filter((c) => c.id !== entry.id),
       };
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
-      runCloudSync(saveOrderToDb(updatedOrder));
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder! : o)));
     }
+    runCloudSync(
+      (async () => {
+        if (updatedPart) await saveInventoryItemToDb(updatedPart);
+        if (updatedOrder) await saveOrderToDb(updatedOrder);
+      })(),
+      () => {
+        setInventory(prevInventory);
+        setOrders(prevOrders);
+      }
+    );
     showToast(`Devuelto ${entry.qty}x ${entry.name} al almacén`);
   };
 
@@ -1075,26 +1594,46 @@ export default function App() {
       confirmLabel: 'Eliminar orden',
       tone: 'danger',
       onConfirm: () => {
-        if (order.internalConsumption.length > 0) {
-          const restoredParts = inventory
-            .map((inv) => {
-              const restore = order.internalConsumption
-                .filter((c) => c.inventoryId === inv.id)
-                .reduce((s, c) => s + c.qty, 0);
-              return restore > 0 ? { ...inv, stock: inv.stock + restore } : null;
-            })
-            .filter((x): x is InventoryItem => x !== null);
+        const prevInventory = inventory;
+        const prevOrders = orders;
+        const restoredParts =
+          order.internalConsumption.length > 0
+            ? inventory
+                .map((inv) => {
+                  const restore = order.internalConsumption
+                    .filter((c) => c.inventoryId === inv.id)
+                    .reduce((s, c) => s + c.qty, 0);
+                  return restore > 0 ? { ...inv, stock: inv.stock + restore } : null;
+                })
+                .filter((x): x is InventoryItem => x !== null)
+            : [];
+
+        if (restoredParts.length > 0) {
           setInventory((prev) =>
             prev.map((inv) => {
               const found = restoredParts.find((r) => r.id === inv.id);
               return found || inv;
             })
           );
-          runCloudSync(saveInventoryItemsToDb(restoredParts));
         }
         setOrders((prev) => prev.filter((o) => o.id !== order.id));
-        runCloudSync(deleteOrderFromDb(order.id));
+        runCloudSync(
+          (async () => {
+            if (restoredParts.length > 0) await saveInventoryItemsToDb(restoredParts);
+            await deleteOrderFromDb(order.id);
+          })(),
+          () => {
+            setInventory(prevInventory);
+            setOrders(prevOrders);
+          }
+        );
         setSelectedOrderId(null);
+        void logAuditEvent({
+          action: 'Orden cancelada',
+          entityType: 'workshop_orders',
+          entityId: order.id,
+          details: { clientName: order.clientName },
+        });
         showToast(`Orden ${order.id} eliminada`);
       },
     });
@@ -1105,30 +1644,76 @@ export default function App() {
     method: PaymentMethod,
     dateIso?: string
   ) => {
+    const entryDateIso = dateIso || getTodayIsoDate();
+    const entryDateStr = isoDateToDisplayDate(entryDateIso);
+    const entryTimeStr = getCurrentTimeStr();
+
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void confirmDispatchAtomic({
+        orderId: order.id,
+        paymentMethod: method,
+        exchangeRate,
+        entryDate: entryDateIso,
+        dateDisplay: entryDateStr,
+        timeStr: entryTimeStr,
+      })
+        .then((res) => {
+          if (res.inventory.length > 0) {
+            setInventory((prev) =>
+              prev.map((inv) => res.inventory.find((u) => u.id === inv.id) || inv)
+            );
+          }
+          setDispatches((prev) => [res.note, ...prev]);
+          setOrders((prev) => prev.filter((o) => o.id !== order.id));
+          if (res.client) {
+            setClients((prev) => prev.map((c) => (c.id === res.client!.id ? res.client! : c)));
+          }
+          if (res.movement) {
+            setCashMovements((prev) => [res.movement!, ...prev]);
+          }
+          setOrderToDispatch(null);
+          setDispatchTab('historial');
+          setPrintableDoc({ kind: 'note', data: res.note });
+          triggerStamp('DESPACHADO', res.note.id, 'amber');
+          showToast(`Despacho completado → Nota ${res.note.id} emitida`);
+        })
+        .catch((err) => {
+          console.error('[Supabase dispatch error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevInventory = inventory;
+    const prevDispatches = dispatches;
+    const prevOrders = orders;
+    const prevClients = clients;
+    const prevCashMovements = cashMovements;
+
     const totalUsd = calcItemsTotal(order.items);
     const paidPreviouslyUsd = calcDepositsTotal(order.deposits);
     const remainingUsd = Math.max(0, totalUsd - paidPreviouslyUsd);
     const client = clients.find((c) => c.id === order.clientId);
-    const entryDateStr = isoDateToDisplayDate(dateIso);
-    const entryTimeStr = getCurrentTimeStr();
 
     const partItems = order.items.filter((i) => i.type === 'part' && i.inventoryId);
-    if (partItems.length > 0) {
-      const updatedParts = inventory
-        .map((inv) => {
-          const used = partItems
-            .filter((p) => p.inventoryId === inv.id)
-            .reduce((s, p) => s + Number(p.qty || 0), 0);
-          return used > 0 ? { ...inv, stock: Math.max(0, inv.stock - used) } : null;
-        })
-        .filter((x): x is InventoryItem => x !== null);
+    const updatedParts =
+      partItems.length > 0
+        ? inventory
+            .map((inv) => {
+              const used = partItems
+                .filter((p) => p.inventoryId === inv.id)
+                .reduce((s, p) => s + Number(p.qty || 0), 0);
+              return used > 0 ? { ...inv, stock: Math.max(0, inv.stock - used) } : null;
+            })
+            .filter((x): x is InventoryItem => x !== null)
+        : [];
+    if (updatedParts.length > 0) {
       setInventory((prev) =>
         prev.map((inv) => {
           const found = updatedParts.find((u) => u.id === inv.id);
           return found || inv;
         })
       );
-      runCloudSync(saveInventoryItemsToDb(updatedParts));
     }
 
     const newNoteId = nextSequentialId(
@@ -1147,6 +1732,7 @@ export default function App() {
       machinery: order.machinery,
       technician: order.technician || 'Sin asignar',
       date: `${entryDateStr}, ${entryTimeStr}`,
+      entryDate: entryDateIso,
       paymentMethod: method,
       exchangeRate,
       totalUsd,
@@ -1158,28 +1744,48 @@ export default function App() {
 
     setDispatches((prev) => [newNote, ...prev]);
     setOrders((prev) => prev.filter((o) => o.id !== order.id));
-    runCloudSync(saveDeliveryNoteToDb(newNote));
-    runCloudSync(deleteOrderFromDb(order.id));
 
+    let updatedClient: Client | null = null;
+    let movement: CashMovement | null = null;
     if (method === 'Crédito' && remainingUsd > 0 && client) {
-      const updatedClient: Client = {
+      updatedClient = {
         ...client,
         balanceUsd: Number((client.balanceUsd + remainingUsd).toFixed(2)),
       };
-      setClients((prev) => prev.map((c) => (c.id === client.id ? updatedClient : c)));
-      runCloudSync(saveClientToDb(updatedClient));
+      setClients((prev) => prev.map((c) => (c.id === client.id ? updatedClient! : c)));
     } else if (remainingUsd > 0) {
-      const movement: CashMovement = {
+      movement = {
         id: `mov-${Date.now()}`,
         date: entryDateStr,
+        entryDate: entryDateIso,
         time: entryTimeStr,
         concept: `Despacho ${newNote.id} (${order.clientName})`,
         method: method as NonCreditPaymentMethod,
         amountUsd: remainingUsd,
+        clientId: order.clientId || null,
+        referenceId: newNote.id,
+        exchangeRate,
+        closureId: null,
       };
-      setCashMovements((prev) => [movement, ...prev]);
-      runCloudSync(saveCashMovementToDb(movement));
+      setCashMovements((prev) => [movement!, ...prev]);
     }
+
+    runCloudSync(
+      (async () => {
+        if (updatedParts.length > 0) await saveInventoryItemsToDb(updatedParts);
+        await saveDeliveryNoteToDb(newNote);
+        await deleteOrderFromDb(order.id);
+        if (updatedClient) await saveClientToDb(updatedClient);
+        if (movement) await saveCashMovementToDb(movement);
+      })(),
+      () => {
+        setInventory(prevInventory);
+        setDispatches(prevDispatches);
+        setOrders(prevOrders);
+        setClients(prevClients);
+        setCashMovements(prevCashMovements);
+      }
+    );
 
     setOrderToDispatch(null);
     setDispatchTab('historial');
@@ -1189,15 +1795,29 @@ export default function App() {
   };
 
   const handleSavePart = (editingId: string | null, data: Omit<InventoryItem, 'id'>) => {
+    const prevInventory = inventory;
     if (editingId) {
+      const prevPart = inventory.find((i) => i.id === editingId);
       const updated: InventoryItem = { id: editingId, ...data };
       setInventory((prev) => prev.map((i) => (i.id === editingId ? updated : i)));
-      runCloudSync(saveInventoryItemToDb(updated));
+      runCloudSync(saveInventoryItemToDb(updated), () => {
+        setInventory(prevInventory);
+      });
+      if (prevPart && prevPart.priceUsd !== data.priceUsd) {
+        void logAuditEvent({
+          action: 'Precio de repuesto modificado',
+          entityType: 'inventory_items',
+          entityId: editingId,
+          details: { sku: data.sku, before: prevPart.priceUsd, after: data.priceUsd },
+        });
+      }
       showToast(`Repuesto ${data.sku} actualizado`);
     } else {
       const created: InventoryItem = { id: `inv-${Date.now()}`, ...data };
       setInventory((prev) => [created, ...prev]);
-      runCloudSync(saveInventoryItemToDb(created));
+      runCloudSync(saveInventoryItemToDb(created), () => {
+        setInventory(prevInventory);
+      });
       showToast(`Repuesto ${data.sku} agregado al almacén`);
     }
     setPartDrawerOpen(false);
@@ -1206,9 +1826,12 @@ export default function App() {
   };
 
   const handleConfirmRestock = (part: InventoryItem, addQty: number, newCostUsd: number) => {
+    const prevInventory = inventory;
     const updated: InventoryItem = { ...part, stock: part.stock + addQty, costUsd: newCostUsd };
     setInventory((prev) => prev.map((i) => (i.id === part.id ? updated : i)));
-    runCloudSync(saveInventoryItemToDb(updated));
+    runCloudSync(saveInventoryItemToDb(updated), () => {
+      setInventory(prevInventory);
+    });
     setRestockPart(null);
     playWorkshopSound('success', soundEnabled);
     showToast(`+${addQty} uds agregadas a ${part.sku}`);
@@ -1224,15 +1847,20 @@ export default function App() {
       balanceUsd: number;
     }
   ) => {
+    const prevClients = clients;
     if (editingId) {
       const updated: Client = { id: editingId, ...data };
       setClients((prev) => prev.map((c) => (c.id === editingId ? updated : c)));
-      runCloudSync(saveClientToDb(updated));
+      runCloudSync(saveClientToDb(updated), () => {
+        setClients(prevClients);
+      });
       showToast(`Cliente "${data.name}" actualizado`);
     } else {
       const created: Client = { id: `cli-${Date.now()}`, ...data };
       setClients((prev) => [created, ...prev]);
-      runCloudSync(saveClientToDb(created));
+      runCloudSync(saveClientToDb(created), () => {
+        setClients(prevClients);
+      });
       showToast(`Cliente "${data.name}" registrado`);
     }
     setClientDrawerOpen(false);
@@ -1252,8 +1880,17 @@ export default function App() {
       confirmLabel: 'Eliminar cliente',
       tone: 'danger',
       onConfirm: () => {
+        const prevClients = clients;
         setClients((prev) => prev.filter((c) => c.id !== client.id));
-        runCloudSync(deleteClientFromDb(client.id));
+        runCloudSync(deleteClientFromDb(client.id), () => {
+          setClients(prevClients);
+        });
+        void logAuditEvent({
+          action: 'Cliente eliminado',
+          entityType: 'clients',
+          entityId: client.id,
+          details: { name: client.name, balanceUsd: client.balanceUsd },
+        });
         showToast(`Cliente "${client.name}" eliminado`);
       },
     });
@@ -1265,7 +1902,37 @@ export default function App() {
     method: NonCreditPaymentMethod,
     dateIso?: string
   ) => {
-    const paymentDateStr = isoDateToDisplayDate(dateIso);
+    const entryDateIso = dateIso || getTodayIsoDate();
+    const paymentDateStr = isoDateToDisplayDate(entryDateIso);
+    const entryTimeStr = getCurrentTimeStr();
+
+    if (isSupabaseConfigured && isPhase1SchemaReady()) {
+      void registerClientPaymentAtomic({
+        clientId: client.id,
+        amountUsd,
+        method,
+        exchangeRate,
+        entryDate: entryDateIso,
+        dateDisplay: paymentDateStr,
+        timeStr: entryTimeStr,
+      })
+        .then((res) => {
+          setClients((prev) => prev.map((c) => (c.id === res.client.id ? res.client : c)));
+          setCashMovements((prev) => [res.movement, ...prev]);
+          setClientForPayment(null);
+          playWorkshopSound('success', soundEnabled);
+          triggerHaptic(18);
+          showToast(`Abono de ${formatUsd(amountUsd)} aplicado a ${client.name}`);
+        })
+        .catch((err) => {
+          console.error('[Supabase register payment error]', err);
+          showToast(`Supabase: ${formatSupabaseError(err)}`, 'error');
+        });
+      return;
+    }
+
+    const prevClients = clients;
+    const prevCashMovements = cashMovements;
     const updatedClient: Client = {
       ...client,
       balanceUsd: Math.max(0, Number((client.balanceUsd - amountUsd).toFixed(2))),
@@ -1273,15 +1940,28 @@ export default function App() {
     const movement: CashMovement = {
       id: `mov-${Date.now()}`,
       date: paymentDateStr,
-      time: getCurrentTimeStr(),
+      entryDate: entryDateIso,
+      time: entryTimeStr,
       concept: `Abono Cuenta (${client.name})`,
       method,
       amountUsd,
+      clientId: client.id,
+      referenceId: client.id,
+      exchangeRate,
+      closureId: null,
     };
     setClients((prev) => prev.map((c) => (c.id === client.id ? updatedClient : c)));
     setCashMovements((prev) => [movement, ...prev]);
-    runCloudSync(saveClientToDb(updatedClient));
-    runCloudSync(saveCashMovementToDb(movement));
+    runCloudSync(
+      (async () => {
+        await saveClientToDb(updatedClient);
+        await saveCashMovementToDb(movement);
+      })(),
+      () => {
+        setClients(prevClients);
+        setCashMovements(prevCashMovements);
+      }
+    );
     setClientForPayment(null);
     playWorkshopSound('success', soundEnabled);
     triggerHaptic(18);
@@ -1401,25 +2081,45 @@ export default function App() {
               {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setConfigDrawerOpen(true)}
-              className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 hover:text-amber-400 transition-colors cursor-pointer"
-              title="Configuración del Taller, Técnicos y Respaldo"
-              aria-label="Configuración del Taller"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+            {canManageConfig && (
+              <button
+                type="button"
+                onClick={() => setConfigDrawerOpen(true)}
+                className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 hover:text-amber-400 transition-colors cursor-pointer"
+                title="Configuración del Taller, Técnicos y Respaldo"
+                aria-label="Configuración del Taller"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => setCashDrawerOpen(true)}
-              className="px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-zinc-100 flex items-center gap-1.5 transition-colors cursor-pointer"
-              title="Cierre de Caja y Gastos"
-            >
-              <Calculator className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="text-[11px] sm:text-xs font-bold tracking-wide uppercase">Caja</span>
-            </button>
+            {canViewReports && (
+              <button
+                type="button"
+                onClick={() => setReportsDrawerOpen(true)}
+                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-zinc-100 flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="Reportes Gerenciales, Rentabilidad, Cartera y Auditoría"
+              >
+                <BarChart3 className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="hidden sm:inline text-[11px] sm:text-xs font-bold tracking-wide uppercase">
+                  Reportes
+                </span>
+              </button>
+            )}
+
+            {canAccessCash && (
+              <button
+                type="button"
+                onClick={() => setCashDrawerOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-zinc-100 flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="Cierre de Caja y Gastos"
+              >
+                <Calculator className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span className="text-[11px] sm:text-xs font-bold tracking-wide uppercase">
+                  Caja
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -1444,7 +2144,9 @@ export default function App() {
             <div className="flex items-center rounded-xl bg-white/[0.05] border border-white/10 overflow-hidden">
               <span className="px-2.5 py-1.5 font-mono text-[11px] font-bold text-amber-400 flex items-center gap-1 border-r border-white/10">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline uppercase">{workshopConfig.adminUser || 'ADMIN'}</span>
+                <span className="hidden sm:inline uppercase">
+                  {isSupabaseConfigured ? userRole : workshopConfig.adminUser || 'ADMIN'}
+                </span>
               </span>
               <button
                 type="button"
@@ -1672,29 +2374,58 @@ export default function App() {
         onSaveManual={handleSaveManualRate}
       />
 
-      <CashDrawer
-        isOpen={cashDrawerOpen}
-        onClose={() => setCashDrawerOpen(false)}
-        exchangeRate={exchangeRate}
-        cashMovements={cashMovements}
-        cashExpenses={cashExpenses}
-        cashSummaryByMethod={cashSummaryByMethod}
-        dailyCashInUsd={kpis.dailyCashInUsd}
-        dailyExpensesUsd={kpis.dailyExpensesUsd}
-        dailyNetCashUsd={kpis.dailyNetCashUsd}
-        onAddExpense={handleAddExpense}
-        onDeleteExpense={handleDeleteExpense}
-        onResetDay={handleResetCashDay}
-      />
+      <Suspense fallback={null}>
+        {cashDrawerOpen && (
+          <CashDrawer
+            isOpen={cashDrawerOpen}
+            onClose={() => setCashDrawerOpen(false)}
+            exchangeRate={exchangeRate}
+            cashMovements={cashMovements}
+            cashExpenses={cashExpenses}
+            cashClosures={cashClosures}
+            cashSummaryByMethod={cashSummaryByMethod}
+            dailyCashInUsd={kpis.dailyCashInUsd}
+            dailyExpensesUsd={kpis.dailyExpensesUsd}
+            dailyNetCashUsd={kpis.dailyNetCashUsd}
+            onAddExpense={handleAddExpense}
+            onDeleteExpense={handleDeleteExpense}
+            onResetDay={handleResetCashDay}
+          />
+        )}
 
-      <ConfigDrawer
-        isOpen={configDrawerOpen}
-        onClose={() => setConfigDrawerOpen(false)}
-        config={workshopConfig}
-        onSave={handleSaveConfig}
-        onExportBackup={handleExportBackup}
-        onImportBackup={handleImportBackup}
-      />
+        {reportsDrawerOpen && (
+          <ReportsDrawer
+            isOpen={reportsDrawerOpen}
+            onClose={() => setReportsDrawerOpen(false)}
+            dispatches={dispatches}
+            orders={orders}
+            inventory={inventory}
+            clients={clients}
+            cashClosures={cashClosures}
+            userRole={userRole}
+            phase2Ready={phase2Ready}
+            isSupabaseMode={isSupabaseConfigured}
+            auditLogs={auditLogs}
+            userRoles={userRoles}
+            isLoadingAudit={isLoadingAudit}
+            onRefreshAudit={() => {
+              void loadAuditAndRoles();
+            }}
+            onUpdateUserRole={handleUpdateUserRole}
+          />
+        )}
+
+        {configDrawerOpen && (
+          <ConfigDrawer
+            isOpen={configDrawerOpen}
+            onClose={() => setConfigDrawerOpen(false)}
+            config={workshopConfig}
+            onSave={handleSaveConfig}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
+          />
+        )}
+      </Suspense>
 
       <PosDrawer
         isOpen={posDrawerOpen}
@@ -1751,13 +2482,17 @@ export default function App() {
         onConfirm={handleConfirmDispatch}
       />
 
-      <PrintableDocumentDrawer
-        doc={printableDoc}
-        config={workshopConfig}
-        exchangeRate={exchangeRate}
-        onClose={() => setPrintableDoc(null)}
-        onCopyText={handleCopyText}
-      />
+      <Suspense fallback={null}>
+        {printableDoc && (
+          <PrintableDocumentDrawer
+            doc={printableDoc}
+            config={workshopConfig}
+            exchangeRate={exchangeRate}
+            onClose={() => setPrintableDoc(null)}
+            onCopyText={handleCopyText}
+          />
+        )}
+      </Suspense>
 
       <PartDrawer
         isOpen={partDrawerOpen}

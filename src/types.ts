@@ -69,6 +69,8 @@ export interface Quote {
   clientPhone: string;
   machinery: string;
   date: string;
+  entryDate?: string;
+  exchangeRate?: number;
   status: QuoteStatus;
   notes: string;
   items: LineItem[];
@@ -98,6 +100,7 @@ export interface WorkshopOrder {
   machinery: string;
   technician: string;
   date: string;
+  entryDate?: string;
   status: OrderStatus;
   notes: string;
   items: LineItem[];
@@ -119,6 +122,7 @@ export interface DeliveryNote {
   machinery: string;
   technician: string;
   date: string;
+  entryDate?: string;
   paymentMethod: PaymentMethod;
   exchangeRate: number;
   totalUsd: number;
@@ -128,23 +132,51 @@ export interface DeliveryNote {
   items: LineItem[];
 }
 
+export interface CashMethodBreakdown {
+  method: string;
+  inUsd: number;
+  outUsd: number;
+  netUsd: number;
+}
+
+export interface CashClosure {
+  id: string;
+  closedAt: string;
+  exchangeRate: number;
+  totalInUsd: number;
+  totalOutUsd: number;
+  netUsd: number;
+  movementsCount: number;
+  expensesCount: number;
+  breakdown: CashMethodBreakdown[];
+  notes: string;
+}
+
 export interface CashMovement {
   id: string;
   time: string;
   date: string;
+  entryDate?: string;
   concept: string;
   method: NonCreditPaymentMethod;
   amountUsd: number;
+  clientId?: string | null;
+  referenceId?: string | null;
+  exchangeRate?: number;
+  closureId?: string | null;
 }
 
 export interface CashExpense {
   id: string;
   time: string;
   date: string;
+  entryDate?: string;
   concept: string;
   category: string;
   method: NonCreditPaymentMethod;
   amountUsd: number;
+  exchangeRate?: number;
+  closureId?: string | null;
 }
 
 export interface ToastState {
@@ -179,4 +211,26 @@ export interface WorkshopBackup {
   dispatches: DeliveryNote[];
   cashMovements: CashMovement[];
   cashExpenses: CashExpense[];
+  cashClosures?: CashClosure[];
 }
+
+export type UserRole = 'admin' | 'caja' | 'taller';
+
+export interface UserRoleEntry {
+  userId: string;
+  email: string;
+  role: UserRole;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  createdAt: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  details: Record<string, unknown>;
+}
+
