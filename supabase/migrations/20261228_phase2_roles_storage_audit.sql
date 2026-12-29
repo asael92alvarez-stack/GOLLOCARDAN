@@ -181,6 +181,7 @@ CREATE POLICY "audit_logs_insert" ON public.audit_logs
 
 -- workshop_config: todos leen; solo admin modifica
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.workshop_config;
+DROP POLICY IF EXISTS "authenticated_all_config" ON public.workshop_config;
 DROP POLICY IF EXISTS "workshop_config_select" ON public.workshop_config;
 DROP POLICY IF EXISTS "workshop_config_admin_write" ON public.workshop_config;
 
@@ -195,6 +196,7 @@ CREATE POLICY "workshop_config_admin_write" ON public.workshop_config
 
 -- inventory_items: todos leen/actualizan stock; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.inventory_items;
+DROP POLICY IF EXISTS "authenticated_all_inventory" ON public.inventory_items;
 DROP POLICY IF EXISTS "inventory_items_select" ON public.inventory_items;
 DROP POLICY IF EXISTS "inventory_items_insert" ON public.inventory_items;
 DROP POLICY IF EXISTS "inventory_items_update" ON public.inventory_items;
@@ -218,6 +220,7 @@ CREATE POLICY "inventory_items_delete" ON public.inventory_items
 
 -- clients: todos leen; admin/caja crean y editan; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.clients;
+DROP POLICY IF EXISTS "authenticated_all_clients" ON public.clients;
 DROP POLICY IF EXISTS "clients_select" ON public.clients;
 DROP POLICY IF EXISTS "clients_insert" ON public.clients;
 DROP POLICY IF EXISTS "clients_update" ON public.clients;
@@ -241,6 +244,7 @@ CREATE POLICY "clients_delete" ON public.clients
 
 -- quotes: todos leen; admin/caja crean y editan; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.quotes;
+DROP POLICY IF EXISTS "authenticated_all_quotes" ON public.quotes;
 DROP POLICY IF EXISTS "quotes_select" ON public.quotes;
 DROP POLICY IF EXISTS "quotes_insert" ON public.quotes;
 DROP POLICY IF EXISTS "quotes_update" ON public.quotes;
@@ -264,6 +268,7 @@ CREATE POLICY "quotes_delete" ON public.quotes
 
 -- workshop_orders: todos leen y actualizan (taller sube fotos, notas, estado); admin/caja crean/despachan
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.workshop_orders;
+DROP POLICY IF EXISTS "authenticated_all_orders" ON public.workshop_orders;
 DROP POLICY IF EXISTS "workshop_orders_select" ON public.workshop_orders;
 DROP POLICY IF EXISTS "workshop_orders_insert" ON public.workshop_orders;
 DROP POLICY IF EXISTS "workshop_orders_update" ON public.workshop_orders;
@@ -287,6 +292,7 @@ CREATE POLICY "workshop_orders_delete" ON public.workshop_orders
 
 -- delivery_notes: todos leen; admin/caja emiten; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.delivery_notes;
+DROP POLICY IF EXISTS "authenticated_all_notes" ON public.delivery_notes;
 DROP POLICY IF EXISTS "delivery_notes_select" ON public.delivery_notes;
 DROP POLICY IF EXISTS "delivery_notes_insert" ON public.delivery_notes;
 DROP POLICY IF EXISTS "delivery_notes_update" ON public.delivery_notes;
@@ -310,6 +316,7 @@ CREATE POLICY "delivery_notes_delete" ON public.delivery_notes
 
 -- cash_movements: admin y caja operan; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.cash_movements;
+DROP POLICY IF EXISTS "authenticated_all_cash_in" ON public.cash_movements;
 DROP POLICY IF EXISTS "cash_movements_select" ON public.cash_movements;
 DROP POLICY IF EXISTS "cash_movements_insert" ON public.cash_movements;
 DROP POLICY IF EXISTS "cash_movements_update" ON public.cash_movements;
@@ -334,6 +341,7 @@ CREATE POLICY "cash_movements_delete" ON public.cash_movements
 
 -- cash_expenses: admin y caja operan; solo admin elimina
 DROP POLICY IF EXISTS "Allow authenticated full access" ON public.cash_expenses;
+DROP POLICY IF EXISTS "authenticated_all_cash_out" ON public.cash_expenses;
 DROP POLICY IF EXISTS "cash_expenses_select" ON public.cash_expenses;
 DROP POLICY IF EXISTS "cash_expenses_insert" ON public.cash_expenses;
 DROP POLICY IF EXISTS "cash_expenses_update" ON public.cash_expenses;
@@ -361,6 +369,7 @@ DO $$
 BEGIN
   IF to_regclass('public.cash_closures') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS "Allow authenticated full access" ON public.cash_closures';
+    EXECUTE 'DROP POLICY IF EXISTS "authenticated_all_cash_closures" ON public.cash_closures';
     EXECUTE 'DROP POLICY IF EXISTS "cash_closures_select" ON public.cash_closures';
     EXECUTE 'DROP POLICY IF EXISTS "cash_closures_insert" ON public.cash_closures';
     EXECUTE 'DROP POLICY IF EXISTS "cash_closures_delete" ON public.cash_closures';
