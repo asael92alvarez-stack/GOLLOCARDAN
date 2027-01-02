@@ -1,19 +1,88 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Archivo", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+
+  /* Gollo Cardan design tokens — galvanized paper, graphite ink, safety amber */
+  --color-paper: #eef0f1;
+  --color-paper-deep: #e1e4e7;
+  --color-surface: #fbfbfa;
+  --color-ink: #111418;
+  --color-graphite: #1d2229;
+  --color-steel: #5a626d;
+  --color-line: #cfd4d9;
+  --color-amber: #f5b400;
+  --color-amber-deep: #8a5a00;
+  --color-amber-soft: #fbf0d6;
+  --color-green: #0f6b45;
+  --color-green-soft: #e2f1ea;
+  --color-red: #b42318;
+  --color-red-soft: #fbe9e7;
+
+  --radius-plate: 3px;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: var(--color-paper);
+  }
+
+  body {
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  :focus-visible {
+    outline: 3px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+
+  /* Amber focus ring on graphite surfaces for AA contrast */
+  .on-dark :focus-visible {
+    outline-color: var(--color-amber);
+  }
+
+  ::selection {
+    background-color: var(--color-amber);
+    color: var(--color-ink);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Public site: subtle drafting-grid backdrop */
+.blueprint-grid {
+  background-image:
+    linear-gradient(to right, rgba(17, 20, 24, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(17, 20, 24, 0.055) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.75rem;
+  z-index: 100;
+  padding: 0.75rem 1rem;
+  background: var(--color-ink);
+  color: var(--color-paper);
+  font-weight: 700;
+  border-radius: var(--radius-plate);
+}
+
+.skip-link:focus {
+  left: 0.75rem;
 }
 
 .shop-floor-bg {
