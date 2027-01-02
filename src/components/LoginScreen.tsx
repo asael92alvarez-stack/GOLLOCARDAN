@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, Clock, Eye, EyeOff, Hammer, Loader2, Lock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Clock, Eye, EyeOff, Hammer, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { WorkshopConfig } from '../types';
 
@@ -216,6 +216,14 @@ export function LoginScreen({ config, sessionMessage, onLogin }: LoginScreenProp
               </p>
             )
           )}
+
+          <a
+            href="/"
+            className="flex items-center justify-center gap-1.5 pt-1 font-mono text-[11px] text-zinc-500 transition-colors hover:text-amber-400"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Volver al sitio público
+          </a>
         </form>
       </div>
     </div>
